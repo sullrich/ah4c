@@ -36,7 +36,9 @@ const (
 	playerRetry         = 3 * time.Second
 )
 
-func playerCaptionsEnabled() bool {
+// playerCaptionsDefault is the setting before anyone has saved one on the
+// Closed Captions page.
+func playerCaptionsDefault() bool {
 	return strings.EqualFold(os.Getenv("PLAYER_CAPTIONS"), "TRUE")
 }
 
@@ -264,6 +266,44 @@ var (
 	playerOwners   = map[string]*playerCaptions{}
 )
 
+// A box left logging also stops drawing its captions, and a stream that never
+// got to stop() leaves it that way. So boxes are switched back when ah4c starts
+// and when the setting is switched off.
+func quietPlayerBoxes() {
+	for _, t := range tuners {
+		if t.tunerip != "" {
+			go quietPlayerBox(t.tunerip)
+		}
+	}
+}
+
+// quietPlayerBox switches logging off on a box no stream is reading. The lock
+// is not held over adb, which would make a tune wait on it, so a stream that
+// arrived meanwhile has its setting put back.
+func quietPlayerBox(tunerip string) {
+	if playerOwned(tunerip) {
+		return
+	}
+	setPlayerLog(tunerip, "SUPPRESS")
+	if playerOwned(tunerip) {
+		setPlayerLog(tunerip, "VERBOSE")
+	}
+}
+
+func playerOwned(tunerip string) bool {
+	playerOwnersMu.Lock()
+	defer playerOwnersMu.Unlock()
+	return playerOwners[tunerip] != nil
+}
+
+// setPlayerLog is a variable so that tests need no box.
+var setPlayerLog = func(tunerip, level string) {
+	ctx, cancel := context.WithTimeout(context.Background(), adbTimeout)
+	defer cancel()
+	exec.CommandContext(ctx, "adb", "-s", tunerip, "shell",
+		"setprop", "log.tag."+playerCaptionTag, level).Run()
+}
+
 func (p *playerCaptions) adb(args ...string) *exec.Cmd {
 	return exec.CommandContext(p.ctx, "adb", append([]string{"-s", p.tunerip}, args...)...)
 }
@@ -407,10 +447,5 @@ func (p *playerCaptions) stop() {
 		return
 	}
 	delete(playerOwners, p.tunerip)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), adbTimeout)
-		defer cancel()
-		exec.CommandContext(ctx, "adb", "-s", p.tunerip, "shell",
-			"setprop", "log.tag."+playerCaptionTag, "SUPPRESS").Run()
-	}()
+	go setPlayerLog(p.tunerip, "SUPPRESS")
 }

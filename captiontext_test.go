@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -129,4 +130,57 @@ func TestNoCaptionTrackUntilTheFirstCaption(t *testing.T) {
 		t.Fatal("bad table checksum")
 	}
 	p.stop()
+}
+
+func TestCaptionsTuner(t *testing.T) {
+	all := captionConfig{}
+	some := captionConfig{Tuners: []int{1}}
+	if !captionsTuner(all, 0) || !captionsTuner(some, 1) {
+		t.Error("a selected tuner was left out")
+	}
+	if captionsTuner(some, 0) {
+		t.Error("an unselected tuner was captioned")
+	}
+}
+
+// The environment variable sets the starting value only: a saved setting wins,
+// and a file saved before the setting existed keeps the starting value.
+func TestPlayerSettingAndEnvironment(t *testing.T) {
+	t.Setenv("PLAYER_CAPTIONS", "true")
+	for file, want := range map[string]bool{`{}`: true, `{"player":false}`: false} {
+		cfg := defaultCaptionConfig()
+		if err := json.Unmarshal([]byte(file), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Player != want {
+			t.Errorf("%s: player = %v, want %v", file, cfg.Player, want)
+		}
+	}
+}
+
+func TestQuietPlayerBox(t *testing.T) {
+	was := setPlayerLog
+	defer func() { setPlayerLog = was; delete(playerOwners, "box") }()
+	var got []string
+	arrives := false
+	setPlayerLog = func(_, level string) {
+		got = append(got, level)
+		if arrives {
+			playerOwners["box"] = &playerCaptions{}
+		}
+	}
+
+	quietPlayerBox("box")
+	playerOwners["box"] = &playerCaptions{}
+	quietPlayerBox("box")
+	if strings.Join(got, " ") != "SUPPRESS" {
+		t.Errorf("idle then owned box: %v", got)
+	}
+
+	got, arrives = nil, true
+	delete(playerOwners, "box")
+	quietPlayerBox("box")
+	if strings.Join(got, " ") != "SUPPRESS VERBOSE" {
+		t.Errorf("stream arriving during the switch off: %v", got)
+	}
 }

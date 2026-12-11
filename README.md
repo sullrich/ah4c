@@ -46,6 +46,16 @@ ah4c WebUI:
 
 <img width="1666" height="2823" alt="screencapture-docker6-2026-08-23-11_15_39" src="https://github.com/user-attachments/assets/65fccf8a-9f85-4723-8e4b-c0e0b876cd6f" />
 
+**FastChannels Player captions.** If your tuners run FastChannels Player, turn on **Use
+FastChannels Player captions** on the Closed Captions page. ah4c reads the captions the
+player is showing over adb and writes them into the stream, so they are the channel's own
+words and nothing has to be downloaded. The CC option appears a few seconds after the
+first caption, and not at all on a channel without captions. It works alone or alongside
+speech transcription. With both on, channels with their own captions use those and speech
+covers channels without them. Transcription still runs on every stream, so it costs as
+much as on its own, and a channel may open with transcribed text until its first caption
+arrives.
+
 Streaming apps hand the encoder a picture with the captions already stripped off, so
 everything downstream of ah4c has nothing to display. The **Closed Captions** page adds
 them back.

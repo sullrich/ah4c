@@ -185,8 +185,13 @@ func findCaptionModel(key string) (captionModel, bool) {
 // ---------------------------------------------------------------------------
 
 type captionConfig struct {
-	Enabled bool   `json:"enabled"`
-	Model   string `json:"model"`
+	Enabled bool `json:"enabled"`
+	// Player takes the captions FastChannels Player is showing on the box. It
+	// is separate from Enabled, which is speech recognition: either works
+	// alone, and with both on speech covers what the player has no captions
+	// for.
+	Player bool   `json:"player"`
+	Model  string `json:"model"`
 	// Language is an ISO code from the model's catalog entry, or "auto".
 	Language string `json:"language"`
 	// Style selects the CEA-608 presentation mode.
@@ -234,6 +239,7 @@ type captionConfig struct {
 func defaultCaptionConfig() captionConfig {
 	return captionConfig{
 		Enabled:     false,
+		Player:      playerCaptionsDefault(),
 		Model:       parakeetUnified.Key,
 		Language:    "en",
 		Style:       "box2",
@@ -260,6 +266,13 @@ func warnIfNotPersistent() {
 }
 
 func loadCaptionConfig() {
+	// The tuners are known by now, and nothing is streaming yet.
+	quietPlayerBoxes()
+	// Built again here: the environment file has been read by now.
+	cfg := defaultCaptionConfig()
+	captionCfgLock.Lock()
+	captionCfg = cfg
+	captionCfgLock.Unlock()
 	b, err := os.ReadFile(captionCfgFile)
 	if err != nil {
 		if !os.IsNotExist(err) {
@@ -267,7 +280,6 @@ func loadCaptionConfig() {
 		}
 		return
 	}
-	cfg := defaultCaptionConfig()
 	if err := json.Unmarshal(b, &cfg); err != nil {
 		logger("[CC] Ignoring malformed %s: %v", captionCfgFile, err)
 		return
@@ -275,7 +287,7 @@ func loadCaptionConfig() {
 	captionCfgLock.Lock()
 	captionCfg = cfg
 	captionCfgLock.Unlock()
-	logger("[CC] Loaded config: enabled=%v model=%s language=%s style=%s", cfg.Enabled, cfg.Model, cfg.Language, cfg.Style)
+	logger("[CC] Loaded config: enabled=%v player=%v model=%s language=%s style=%s", cfg.Enabled, cfg.Player, cfg.Model, cfg.Language, cfg.Style)
 }
 
 func saveCaptionConfig(cfg captionConfig) error {
@@ -324,8 +336,15 @@ func saveCaptionConfig(cfg captionConfig) error {
 	}
 	captionCfgLock.Lock()
 	was := captionCfg.Enabled
+	wasPlayer := captionCfg.Player
 	captionCfg = cfg
 	captionCfgLock.Unlock()
+	if cfg.Player != wasPlayer {
+		logger("[CC] FastChannels Player captions: %v", cfg.Player)
+		if !cfg.Player {
+			quietPlayerBoxes()
+		}
+	}
 	refreshCaptionReady()
 	// Switching captions on is what asks for the graphics driver, because
 	// startup no longer installs one for a container that was not captioning.
