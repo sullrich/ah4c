@@ -255,6 +255,9 @@ type captionInjector struct {
 	// service; pmtDone records that the attempt has been made.
 	pmtPatch []byte
 	pmtDone  bool
+	// late is set once any picture has gone out without captions because there
+	// were none to carry yet.
+	late bool
 
 	ccCount  int
 	lastPTS  int64
@@ -367,8 +370,11 @@ func (ci *captionInjector) packet(p []byte) error {
 	// Announce the caption service in the program table, so a player that
 	// does not decode the video to look for caption messages still knows they
 	// are there.
-	if pid == ci.pmtPID && ci.videoPID >= 0 && !ci.pmtDone {
+	if pid == ci.pmtPID && ci.videoPID >= 0 && !ci.pmtDone && !ci.enc.unheard.Load() {
 		if q := addCaptionDescriptor(p, ci.videoPID); q != nil {
+			if ci.late {
+				nextPMTVersion(q)
+			}
 			ci.pmtPatch = q
 			logger("[CC] %s announced the caption service in the program table", ci.log)
 		}
@@ -732,6 +738,15 @@ func (ci *captionInjector) flush() error {
 		// The source already carries captions. Do not add a second set.
 		return ci.passthroughWindow()
 	}
+
+	if ci.enc.unheard.Load() {
+		// Nothing to carry yet, so the stream does not claim any captions. The
+		// picture rate is still measured, ready for when there are some.
+		ci.late = true
+		ci.trackFrameRate(ptsVal)
+		ci.lastPTS = ptsVal
+		return ci.passthroughWindow()
+	}
 	ci.trackFrameRate(ptsVal)
 
 	// Everything recognized before the first picture goes out belongs to audio
@@ -750,7 +765,8 @@ func (ci *captionInjector) flush() error {
 	// queued, playback after five seconds leaves five seconds of it.
 	//
 	// The viewer's timeline starts here, so this is where the encoder starts.
-	if ci.injected == 0 {
+	// Not for an encoder that started late: what it holds is the first caption.
+	if ci.injected == 0 && !ci.late {
 		ci.enc.reset()
 	}
 	send := ci.onPicture(ptsVal)

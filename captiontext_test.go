@@ -1,0 +1,132 @@
+package main
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+	"time"
+)
+
+// sent runs snapshots through playerWords and returns what the encoder would be
+// given, with a bar where the screen was replaced.
+func sent(snapshots ...string) string {
+	var p playerWords
+	var out []string
+	for _, s := range snapshots {
+		ended, words, newScreen := p.update(s)
+		out = append(out, ended...)
+		if newScreen {
+			out = append(out, "|")
+		}
+		out = append(out, words...)
+	}
+	return strings.Join(append(out, p.flush()...), " ")
+}
+
+func TestPlayerWords(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		in   []string
+		want string
+	}{
+		{"grows a character at a time", []string{"TH", "THE", "THE E", "THE EYES"}, "THE EYES"},
+		{"top row scrolls away", []string{"ONE TWO\nTHREE", "ONE TWO\nTHREE FOUR", "THREE FOUR\nFIVE"}, "ONE TWO THREE FOUR FIVE"},
+		{"held word is first after a scroll", []string{"ONE TWO\nTHR", "THREE"}, "ONE TWO THREE"},
+		{"new screen", []string{"HELLO THERE", "GOOD NIGHT"}, "HELLO THERE | GOOD NIGHT"},
+		{"new screen sharing one word", []string{"I SAW THE", "THE END"}, "I SAW THE | THE END"},
+		{"cleared then repeated", []string{"YES", "", "YES"}, "YES | YES"},
+		{"unfinished word corrected", []string{"A BIG DOF", "A BIG DOG"}, "A BIG DOG"},
+		{"one sent word corrected in a long run", []string{"WE ALL KNOW THAT TOO", "WE ALL NEW THAT TOO MUCH"}, "WE ALL KNOW THAT TOO MUCH"},
+	} {
+		if got := sent(c.in...); got != c.want {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+func TestPlayerHasCaptions(t *testing.T) {
+	now := time.Now()
+	yes, no := true, false
+	for _, c := range []struct {
+		name  string
+		track *bool
+		last  time.Time
+		want  bool
+	}{
+		{"nothing heard", nil, time.Time{}, false},
+		{"recent caption", nil, now.Add(-time.Second), true},
+		{"gone quiet", nil, now.Add(-playerCaptionLinger), false},
+		{"track, long silence", &yes, now.Add(-time.Hour), true},
+		{"no track", &no, now, false},
+	} {
+		if got := playerHasCaptions(c.track, c.last, now); got != c.want {
+			t.Errorf("%s: got %v", c.name, got)
+		}
+	}
+}
+
+func TestPlayerTakesTheEncoder(t *testing.T) {
+	e := newTextEngine(captionConfig{}, "test")
+	p := newPlayerCaptions("box", "test", e.enc)
+	e.enc.setStyle(encoderStyle{popon: true, boxRows: 2, rows: ccRU3})
+
+	spoke := 0
+	p.speak(func() { spoke++ })
+	p.read(strings.NewReader("--------- beginning of main\n{\"n\":1,\"t\":\"HELLO THERE\"}\n"))
+	p.speak(func() { spoke++ })
+	if spoke != 1 || !p.using || e.enc.popon || e.enc.backlog() == 0 {
+		t.Fatalf("player did not take over: spoke=%d using=%v popon=%v", spoke, p.using, e.enc.popon)
+	}
+
+	p.lastCue = time.Now().Add(-playerCaptionLinger)
+	p.speak(func() { spoke++ })
+	if spoke != 2 || p.using || !e.enc.popon {
+		t.Fatalf("speech did not get the encoder back: spoke=%d using=%v popon=%v", spoke, p.using, e.enc.popon)
+	}
+	p.stop()
+}
+
+func TestNoCaptionTrackUntilTheFirstCaption(t *testing.T) {
+	// PAT naming a program table on PID 0x1000, then that table with one H.264
+	// stream on PID 0x100.
+	packet := func(pid int, section []byte) []byte {
+		p := bytes.Repeat([]byte{0xFF}, tsPacketSize)
+		copy(p, []byte{0x47, 0x40 | byte(pid>>8), byte(pid), 0x10, 0x00})
+		crc := mpegCRC(section)
+		copy(p[5:], append(section, byte(crc>>24), byte(crc>>16), byte(crc>>8), byte(crc)))
+		return p
+	}
+	pat := packet(0, []byte{0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xF0, 0x00})
+	pmt := packet(0x1000, []byte{0x02, 0xB0, 0x12, 0x00, 0x01, 0xC1, 0x00, 0x00, 0xE1, 0x00, 0xF0, 0x00, 0x1B, 0xE1, 0x00, 0xF0, 0x00})
+
+	e := newTextEngine(captionConfig{}, "test")
+	var out bytes.Buffer
+	inj := newCaptionInjector(&out, e.enc, "test")
+	inj.Write(pat)
+	inj.Write(pmt)
+	if !bytes.Equal(out.Bytes(), append(append([]byte(nil), pat...), pmt...)) {
+		t.Fatal("stream changed before there was anything to say")
+	}
+
+	p := newPlayerCaptions("box", "test", e.enc)
+	p.read(strings.NewReader("{\"track\":true}\n{\"t\":\"\"}\n"))
+	if !e.enc.unheard.Load() {
+		t.Fatal("woke without a caption")
+	}
+	inj.late = true // as a picture passing through would have left it
+	p.read(strings.NewReader("{\"t\":\"HELLO\"}\n"))
+	out.Reset()
+	inj.Write(pmt)
+	sec := psiSection(tsPayload(out.Bytes()))
+	end := 3 + (int(sec[1]&0x0F)<<8 | int(sec[2]))
+	if !bytes.Contains(sec[:end], captionDescriptor) {
+		t.Fatal("caption service not announced after the first caption")
+	}
+	if got := sec[5] >> 1 & 0x1F; got != 1 {
+		t.Fatalf("table version %d, want 1", got)
+	}
+	if mpegCRC(sec[:end]) != 0 {
+		t.Fatal("bad table checksum")
+	}
+	p.stop()
+}
