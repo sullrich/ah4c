@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -60,7 +61,7 @@ func TestPlayerHasCaptions(t *testing.T) {
 		{"track, long silence", &yes, now.Add(-time.Hour), true},
 		{"no track", &no, now, false},
 	} {
-		if got := playerHasCaptions(c.track, c.last, now); got != c.want {
+		if got := playerHasCaptions(c.track, now.Add(-time.Second), c.last, now); got != c.want {
 			t.Errorf("%s: got %v", c.name, got)
 		}
 	}
@@ -182,5 +183,78 @@ func TestQuietPlayerBox(t *testing.T) {
 	quietPlayerBox("box")
 	if strings.Join(got, " ") != "SUPPRESS VERBOSE" {
 		t.Errorf("stream arriving during the switch off: %v", got)
+	}
+}
+
+func TestOldPlayerVersion(t *testing.T) {
+	for out, want := range map[string]string{
+		"    versionCode=18 minSdk=25\n    versionName=5.2.17\n": "5.2.17",
+		"    versionCode=19 minSdk=25\n    versionName=5.2.18\n": "",
+		"    versionCode=20\n    versionName=5.3.0\n":            "",
+		"    versionCode=7\n":                                    "build 7",
+		"Unable to find package: com.fastchannels.player\n":      "",
+		"": "",
+	} {
+		if got := oldPlayerVersion(out); got != want {
+			t.Errorf("%q: %q, want %q", out, got, want)
+		}
+	}
+}
+
+// "|" is the pause that sends the held word before it is known to be finished.
+func TestPlayerWordsAfterPause(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		in   []string
+		want string
+	}{
+		{"word grows after being sent", []string{"THE E", "|", "THE EYES ARE"}, "THE E EYES ARE"},
+		{"one word grows after being sent", []string{"I", "|", "I'M HERE"}, "I I'M HERE"},
+		{"punctuation added", []string{"HERE", "|", "HERE, NOW"}, "HERE NOW"},
+		{"one-word row left alone by a scroll", []string{"ONE TWO\nTHREE", "|", "THREE", "THREE\nFOUR"}, "ONE TWO THREE FOUR"},
+		{"one-word row kept over a scroll", []string{"ONE TWO\nTHREE", "|", "THREE\nFOUR FIVE"}, "ONE TWO THREE FOUR FIVE"},
+	} {
+		var w playerWords
+		var out []string
+		for _, s := range c.in {
+			if s == "|" {
+				out = append(out, w.flush()...)
+				continue
+			}
+			ended, words, _ := w.update(s)
+			out = append(append(out, ended...), words...)
+		}
+		out = append(out, w.flush()...)
+		if got := strings.Join(out, " "); got != c.want {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// What the player last said about the track must not outlive the player saying
+// it: the channel may have changed, or the log may be gone.
+func TestPlayerTrackAnswerExpires(t *testing.T) {
+	now := time.Now()
+	yes := true
+	if playerHasCaptions(&yes, now.Add(-playerTrackFresh), time.Time{}, now) {
+		t.Error("an old answer still muted speech")
+	}
+	p := newPlayerCaptions("box", "test", nil)
+	p.track, p.trackAt = &yes, now
+	p.lost()
+	if p.track != nil {
+		t.Error("the answer outlived the log")
+	}
+}
+
+// An unreachable box must not erase a warning already known.
+func TestPlayerVersionNoAnswer(t *testing.T) {
+	was := playerDumpsys
+	defer func() { playerDumpsys = was; delete(playerVersions, "box") }()
+	playerVersions["box"] = playerVersion{old: "5.2.17"}
+	playerDumpsys = func(string) (string, error) { return "", errors.New("offline") }
+	checkPlayerVersion("box", "test", 0)
+	if v := playerVersions["box"]; v.old != "5.2.17" || !v.asked.IsZero() {
+		t.Errorf("after no answer: %+v", v)
 	}
 }

@@ -140,8 +140,9 @@
             </div>
             <p class="footnote">
                 The channel's own captions, read from the player on each tuner. Nothing to download. A channel
-                without captions gets no CC option. Needs a FastChannels Player version that reports captions.
+                without captions gets no CC option. Needs FastChannels Player 5.2.18 or newer.
             </p>
+            <div id="playerWarn"></div>
             <div class="cc-master" style="margin-top:1rem;">
                 <label class="cc-switch">
                     <input type="checkbox" id="enabled" onchange="layout()">
@@ -314,7 +315,9 @@ async function busyPoll() {
         const r = await fetch('/api/captions');
         const s = await r.json();
         state.streaming = s.streaming;
+        state.playerWarnings = s.playerWarnings;
         applyBusy();
+        showPlayerWarnings();
     } catch (e) {}
 }
 
@@ -324,17 +327,27 @@ async function load() {
     render();
 }
 
+function showPlayerWarnings() {
+    const list = document.getElementById('player').checked ? state.playerWarnings || [] : [];
+    document.getElementById('playerWarn').innerHTML = list.map(w => `
+        <div class="warn" style="margin:0.6rem 0 0;">
+            <span class="dot"></span>
+            <div><div class="d">${esc(w)}</div></div>
+        </div>`).join('');
+}
+
 // With only player captions on, the speech controls have nothing to act on and
 // are put away. With player captions off the page is as it always was, so a
 // model can be fetched before speech is switched on.
 function layout() {
+    showPlayerWarnings();
     const speech = document.getElementById('enabled').checked;
     const player = document.getElementById('player').checked;
     const show = speech || !player;
     for (const id of ['persist', 'speechCard', 'speechFields', 'recogStat', 'restartNote']) {
         document.getElementById(id).style.display = show ? '' : 'none';
     }
-    document.getElementById('runtime').style.display = speech ? '' : 'none';
+    document.getElementById('runtime').style.display = show ? '' : 'none';
     document.getElementById('bothNote').style.display = speech && player ? '' : 'none';
     document.getElementById('settingsHint').textContent =
         !player ? '' : speech ? 'only Letter case also applies to player captions' : 'for player captions';

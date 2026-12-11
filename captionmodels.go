@@ -266,13 +266,19 @@ func warnIfNotPersistent() {
 }
 
 func loadCaptionConfig() {
-	// The tuners are known by now, and nothing is streaming yet.
-	quietPlayerBoxes()
 	// Built again here: the environment file has been read by now.
 	cfg := defaultCaptionConfig()
 	captionCfgLock.Lock()
 	captionCfg = cfg
 	captionCfgLock.Unlock()
+	// The tuners are known by now and nothing is streaming yet. With the
+	// setting off, ah4c leaves them alone.
+	defer func() {
+		if c := currentCaptionConfig(); c.Player {
+			quietPlayerBoxes()
+			checkPlayerVersions(c, playerVersionFresh)
+		}
+	}()
 	b, err := os.ReadFile(captionCfgFile)
 	if err != nil {
 		if !os.IsNotExist(err) {
@@ -346,6 +352,9 @@ func saveCaptionConfig(cfg captionConfig) error {
 		}
 	}
 	refreshCaptionReady()
+	if cfg.Player {
+		checkPlayerVersions(cfg, 0)
+	}
 	// Switching captions on is what asks for the graphics driver, because
 	// startup no longer installs one for a container that was not captioning.
 	// It runs behind the same gates as any other install now that the server is

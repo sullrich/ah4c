@@ -15,12 +15,16 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 const (
@@ -33,13 +37,141 @@ const (
 	// player's last caption, when the player has not said whether the channel
 	// has a caption track.
 	playerCaptionLinger = 15 * time.Second
-	playerRetry         = 3 * time.Second
+	// playerTrackFresh is how long the player's word on the caption track is
+	// believed. It repeats it every five seconds, so silence means the answer
+	// was about another channel or the player has gone.
+	playerTrackFresh = 12 * time.Second
+	playerRetry      = 3 * time.Second
+	playerRetryMax   = time.Minute
 )
 
 // playerCaptionsDefault is the setting before anyone has saved one on the
 // Closed Captions page.
 func playerCaptionsDefault() bool {
 	return strings.EqualFold(os.Getenv("PLAYER_CAPTIONS"), "TRUE")
+}
+
+// ---------------------------------------------------------------------------
+// Player version
+// ---------------------------------------------------------------------------
+
+// A player older than this reports no captions, which looks the same as a
+// channel without any. So the box is asked, and the page and log say so. It
+// only informs: nothing is held back on the answer.
+const (
+	playerPackage        = "com.fastchannels.player"
+	playerMinVersionCode = 19
+	playerMinVersionName = "5.2.18"
+	// playerVersionFresh is how long an answer from startup is believed.
+	playerVersionFresh = 5 * time.Minute
+	// playerVersionPage is the same for the page, where someone who has just
+	// updated is waiting for the warning to go.
+	playerVersionPage = 30 * time.Second
+)
+
+var (
+	playerVersionCodeRE = regexp.MustCompile(`\bversionCode=(\d+)`)
+	playerVersionNameRE = regexp.MustCompile(`\bversionName=(\S+)`)
+
+	playerVersionsMu sync.Mutex
+	playerVersions   = map[string]playerVersion{} // by tuner address
+)
+
+type playerVersion struct {
+	asked time.Time
+	old   string // the version installed, when it is too old
+}
+
+// oldPlayerVersion reads dumpsys package output and returns the installed
+// version if it is too old. A box without the player, or output that cannot be
+// read, is not reported.
+func oldPlayerVersion(dumpsys string) string {
+	m := playerVersionCodeRE.FindStringSubmatch(dumpsys)
+	if m == nil {
+		return ""
+	}
+	code, err := strconv.Atoi(m[1])
+	if err != nil || code >= playerMinVersionCode {
+		return ""
+	}
+	if n := playerVersionNameRE.FindStringSubmatch(dumpsys); n != nil {
+		return n[1]
+	}
+	return "build " + m[1]
+}
+
+// playerDumpsys is a variable so that tests need no box.
+var playerDumpsys = func(tunerip string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), adbTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "adb", "-s", tunerip, "shell", "dumpsys", "package", playerPackage).Output()
+	return string(out), err
+}
+
+// checkPlayerVersion asks one box, unless it was asked within maxAge or a tune
+// is still on its way to first video. It waits on adb, so it is only ever run
+// on its own goroutine.
+func checkPlayerVersion(tunerip, label string, maxAge time.Duration) {
+	if tunesPending() {
+		return
+	}
+	playerVersionsMu.Lock()
+	v := playerVersions[tunerip]
+	if time.Since(v.asked) < maxAge {
+		playerVersionsMu.Unlock()
+		return
+	}
+	said, before := v.old, v.asked
+	v.asked = time.Now()
+	playerVersions[tunerip] = v
+	playerVersionsMu.Unlock()
+
+	out, err := playerDumpsys(tunerip)
+	old := oldPlayerVersion(out)
+
+	playerVersionsMu.Lock()
+	if err != nil {
+		// No answer is not an answer: keep what was known and ask again.
+		old, v.asked = said, before
+	}
+	v.old = old
+	playerVersions[tunerip] = v
+	playerVersionsMu.Unlock()
+	if old != "" && old != said {
+		logger("[CC] %s %s", label, oldPlayerText(old))
+	}
+}
+
+func oldPlayerText(version string) string {
+	return "FastChannels Player " + version + " is too old to report captions; " +
+		playerMinVersionName + " or newer is needed"
+}
+
+// checkPlayerVersions refreshes every captioned tuner without waiting.
+func checkPlayerVersions(cfg captionConfig, maxAge time.Duration) {
+	for i, t := range tuners {
+		if t.tunerip != "" && captionsTuner(cfg, i) {
+			go checkPlayerVersion(t.tunerip, fmt.Sprintf("tuner%d", i), maxAge)
+		}
+	}
+}
+
+// playerWarnings is what the Closed Captions page shows: the answers already
+// in hand, with a refresh started for next time.
+func playerWarnings(cfg captionConfig) []string {
+	warnings := []string{}
+	if !cfg.Player {
+		return warnings
+	}
+	checkPlayerVersions(cfg, playerVersionPage)
+	playerVersionsMu.Lock()
+	defer playerVersionsMu.Unlock()
+	for i, t := range tuners {
+		if old := playerVersions[t.tunerip].old; old != "" && captionsTuner(cfg, i) {
+			warnings = append(warnings, fmt.Sprintf("Tuner %d: %s", i, oldPlayerText(old)))
+		}
+	}
+	return warnings
 }
 
 // ---------------------------------------------------------------------------
@@ -55,6 +187,9 @@ type playerWords struct {
 	prev []string     // the last snapshot, as words
 	rows map[int]bool // which of those words start a row
 	sent int          // how many of them have been handed on
+	// flushed says the last word handed on went without anything after it,
+	// so it may turn out to have been only part of a word.
+	flushed bool
 }
 
 // update takes a snapshot and returns the words to send. ended holds what was
@@ -70,19 +205,24 @@ func (p *playerWords) update(text string) (ended, words []string, newScreen bool
 	if len(cur) == 0 {
 		ended = p.flush()
 		newScreen = len(p.prev) > 0
-		p.prev, p.rows, p.sent = nil, nil, 0
+		p.prev, p.rows, p.sent, p.flushed = nil, nil, 0, false
 		return ended, nil, newScreen
 	}
-	if scrolled, ok := p.align(cur); ok {
+	if scrolled, ok := p.align(cur, rows); ok {
 		p.sent -= scrolled
+		// What went out cannot be edited, so a word that has since grown is
+		// sent again whole.
+		if i := p.sent - 1; p.flushed && i >= 0 && grew(p.prev[i+scrolled], cur[i]) {
+			p.sent, p.flushed = i, false
+		}
 	} else {
 		ended = p.flush()
 		newScreen = len(p.prev) > 0
-		p.sent = 0
+		p.sent, p.flushed = 0, false
 	}
 	if last := len(cur) - 1; last > p.sent {
 		words = cur[p.sent:last]
-		p.sent = last
+		p.sent, p.flushed = last, false
 	}
 	p.prev, p.rows = cur, rows
 	return ended, words, newScreen
@@ -94,19 +234,28 @@ func (p *playerWords) flush() []string {
 		return nil
 	}
 	w := p.prev[p.sent:]
-	p.sent = len(p.prev)
+	p.sent, p.flushed = len(p.prev), true
 	return w
+}
+
+// grew reports whether is adds letters or digits to was. Added punctuation is
+// not worth saying a word twice for.
+func grew(was, is string) bool {
+	rest, ok := strings.CutPrefix(is, was)
+	return ok && strings.IndexFunc(rest, func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsDigit(r)
+	}) >= 0
 }
 
 // align reports whether cur carries on from the last snapshot, and how many
 // words have left the top of the screen since.
-func (p *playerWords) align(cur []string) (int, bool) {
+func (p *playerWords) align(cur []string, rows map[int]bool) (int, bool) {
 	if len(p.prev) == 0 {
 		return 0, false
 	}
 	for s := 0; s <= p.sent; s++ {
 		// A screen scrolls by whole rows.
-		if (s == 0 || p.rows[s]) && p.continues(cur, s) {
+		if (s == 0 || p.rows[s]) && p.continues(cur, rows, s) {
 			return s, true
 		}
 	}
@@ -115,7 +264,7 @@ func (p *playerWords) align(cur []string) (int, bool) {
 
 // continues reports whether cur is the last snapshot with s words gone from the
 // top.
-func (p *playerWords) continues(cur []string, s int) bool {
+func (p *playerWords) continues(cur []string, rows map[int]bool, s int) bool {
 	kept := p.sent - s
 	if kept > len(cur) {
 		return false
@@ -141,8 +290,10 @@ func (p *playerWords) continues(cur []string, s int) bool {
 	case s == 0:
 		return true
 	default:
-		// After a scroll, a single word in common is too easily chance.
-		return kept >= 2 || held
+		// After a scroll, a single word in common is too easily chance, unless
+		// it is a whole row, already sent, now alone or with a row below it.
+		wholeRow := kept == 1 && p.sent == len(p.prev) && (len(cur) == 1 || rows[1]) && cur[0] == p.prev[s]
+		return kept >= 2 || held || wholeRow
 	}
 }
 
@@ -237,8 +388,10 @@ type playerCaptions struct {
 	using   bool         // the encoder is carrying the player's text
 	speech  encoderStyle // what to put back for the recognizer
 	track   *bool
+	trackAt time.Time
 	lastCue time.Time
 	hold    *time.Timer
+	holds   int // which hold is current; a replaced one does nothing
 }
 
 func newPlayerCaptions(tunerip, label string, enc *cea608) *playerCaptions {
@@ -250,6 +403,9 @@ func newPlayerCaptions(tunerip, label string, enc *cea608) *playerCaptions {
 // stream, which waits for nothing here.
 func (p *playerCaptions) start() {
 	p.once.Do(func() {
+		if p.tunerip == "" {
+			return
+		}
 		// Claimed here rather than in the goroutine, so a stream that closes at
 		// once still finds the box to be its own.
 		playerOwnersMu.Lock()
@@ -309,7 +465,9 @@ func (p *playerCaptions) adb(args ...string) *exec.Cmd {
 }
 
 func (p *playerCaptions) follow() {
+	wait, said := playerRetry, false
 	for p.ctx.Err() == nil {
+		began := time.Now()
 		// Set on every connection: a box that rebooted has forgotten it.
 		err := p.adb("shell", "setprop", "log.tag."+playerCaptionTag, "VERBOSE").Run()
 		if err == nil {
@@ -318,16 +476,32 @@ func (p *playerCaptions) follow() {
 		if p.ctx.Err() != nil {
 			return
 		}
-		if err != nil {
+		p.lost()
+		// A log that held for a while was a good connection. A box that never
+		// answers is retried ever less often and mentioned once.
+		if time.Since(began) > playerRetryMax {
+			wait, said = playerRetry, false
+		}
+		if err != nil && !said {
 			logger("[CC] %s lost the player's caption log: %v", p.label, err)
+			said = true
 		}
 		select {
 		case <-p.ctx.Done():
 			return
-		case <-time.After(playerRetry):
+		case <-time.After(wait):
 		}
+		wait = min(2*wait, playerRetryMax)
 		exec.CommandContext(p.ctx, "adb", "connect", p.tunerip).Run()
 	}
+}
+
+// lost forgets what the player said about the track: nothing more will be heard
+// to correct it, and speech must not stay muted on its account.
+func (p *playerCaptions) lost() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.track = nil
 }
 
 func (p *playerCaptions) readLog() error {
@@ -361,7 +535,7 @@ func (p *playerCaptions) handle(line playerLine) {
 		return
 	}
 	if line.Track != nil {
-		p.track = line.Track
+		p.track, p.trackAt = line.Track, time.Now()
 	}
 	if line.Text == nil {
 		return
@@ -389,10 +563,13 @@ func (p *playerCaptions) handle(line playerLine) {
 	if p.hold != nil {
 		p.hold.Stop()
 	}
+	p.holds++
+	current := p.holds
 	p.hold = time.AfterFunc(playerWordHold, func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		if p.using {
+		// One already waiting for the lock cannot be stopped.
+		if p.using && current == p.holds {
 			p.push(p.words.flush())
 		}
 	})
@@ -408,8 +585,8 @@ func (p *playerCaptions) push(words []string) {
 // playerHasCaptions decides whether speech text is to be discarded. What the
 // player says about the channel's caption track is taken first. A player that
 // says nothing is judged by how recently it sent a caption.
-func playerHasCaptions(track *bool, lastCue, now time.Time) bool {
-	if track != nil {
+func playerHasCaptions(track *bool, trackAt, lastCue, now time.Time) bool {
+	if track != nil && now.Sub(trackAt) < playerTrackFresh {
 		return *track
 	}
 	return !lastCue.IsZero() && now.Sub(lastCue) < playerCaptionLinger
@@ -420,7 +597,7 @@ func playerHasCaptions(track *bool, lastCue, now time.Time) bool {
 func (p *playerCaptions) speak(write func()) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if playerHasCaptions(p.track, p.lastCue, time.Now()) {
+	if playerHasCaptions(p.track, p.trackAt, p.lastCue, time.Now()) {
 		return
 	}
 	if p.using {
@@ -447,5 +624,7 @@ func (p *playerCaptions) stop() {
 		return
 	}
 	delete(playerOwners, p.tunerip)
-	go setPlayerLog(p.tunerip, "SUPPRESS")
+	// Not a plain switch off: a newer stream may claim the box before the
+	// command lands, and this puts its setting back.
+	go quietPlayerBox(p.tunerip)
 }

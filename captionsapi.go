@@ -21,10 +21,12 @@ import (
 
 // captionStatus is what the Closed Captions page renders.
 type captionStatus struct {
-	Config    captionConfig        `json:"config"`
-	Models    []captionStatusModel `json:"models"`
-	Languages map[string]string    `json:"languageNames"`
-	Download  captionDownload      `json:"download"`
+	Config captionConfig `json:"config"`
+	// PlayerWarnings names tuners whose FastChannels Player is too old.
+	PlayerWarnings []string             `json:"playerWarnings"`
+	Models         []captionStatusModel `json:"models"`
+	Languages      map[string]string    `json:"languageNames"`
+	Download       captionDownload      `json:"download"`
 	// The Runtime fields describe the engine the selected model needs, which is
 	// the only one that has to be downloaded for that model to work.
 	Runtime       string `json:"runtime"`
@@ -602,6 +604,7 @@ func captionStatusPayload() captionStatus {
 	}
 	return captionStatus{
 		Config:         cfg,
+		PlayerWarnings: playerWarnings(cfg),
 		Models:         models,
 		Languages:      captionLanguageNames,
 		Download:       downloadStatus(),
