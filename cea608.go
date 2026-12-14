@@ -11,6 +11,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
@@ -214,6 +215,9 @@ type cea608 struct {
 	credit float64
 	pace   float64
 	maxLag float64
+	// unheard marks an encoder with nothing to say yet: the injector leaves the
+	// stream as it found it until this clears.
+	unheard atomic.Bool
 	// pendingBreak is a carriage return the last phrase finished with and this
 	// one has yet to spend. See pushText.
 	pendingBreak bool

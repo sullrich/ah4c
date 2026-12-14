@@ -134,8 +134,19 @@
             <div class="card-title">Closed Captions <span class="hint" id="runtime"></span></div>
             <div class="cc-master">
                 <label class="cc-switch">
-                    <input type="checkbox" id="enabled">
-                    <span>Add captions to every stream</span>
+                    <input type="checkbox" id="player" onchange="layout()">
+                    <span>Use FastChannels Player captions</span>
+                </label>
+            </div>
+            <p class="footnote">
+                The channel's own captions, read from the player on each tuner. Nothing to download. A channel
+                without captions gets no CC option. Needs FastChannels Player 5.2.18 or newer.
+            </p>
+            <div id="playerWarn"></div>
+            <div class="cc-master" style="margin-top:1rem;">
+                <label class="cc-switch">
+                    <input type="checkbox" id="enabled" onchange="layout()">
+                    <span>Transcribe speech into captions</span>
                 </label>
                 <span class="badge badge-idle" id="stateBadge">Off</span>
             </div>
@@ -145,10 +156,15 @@
                 Transcribed on this machine and carried in the stream as ordinary CC1 captions —
                 no sidecar files, no re-encoding, no change to tune speed.
             </p>
+            <p class="footnote" id="bothNote" style="display:none;">
+                With both on, channels with their own captions use those, and speech covers channels without
+                them. Speech transcription still runs on every stream, so it needs the same CPU, GPU and memory
+                as on its own. A channel may open with transcribed text until its first caption arrives.
+            </p>
             <p class="small muted" id="recogStat" style="margin:0.4rem 0 0;"></p>
         </div>
 
-        <div class="card">
+        <div class="card" id="speechCard">
             <div class="card-title">Speech engine <span class="hint" id="engineHint">nothing is bundled; fetch only what you want</span></div>
             <div id="accel"></div>
             <div class="model-list" id="runtimeRow"></div>
@@ -177,7 +193,8 @@
         </div>
 
         <div class="card">
-            <div class="card-title">Caption settings</div>
+            <div class="card-title">Caption settings <span class="hint" id="settingsHint"></span></div>
+            <div id="speechFields">
             <div class="field-row">
                 <label for="language">Language</label>
                 <select id="language" onchange="spellingField()"></select>
@@ -226,6 +243,7 @@
                 </select>
             </div>
             <p class="small muted" style="margin:-0.2rem 0 0.6rem;" id="spellingHelp"></p>
+            </div>
             <div class="field-row">
                 <label for="case">Letter case</label>
                 <select id="case">
@@ -236,7 +254,7 @@
         </div>
 
         <div class="card">
-            <div class="card-title">Tuners <span class="hint">numbered as they are on the Activity page; leave all unchecked to caption every tuner</span></div>
+            <div class="card-title">Tuners <span class="hint">numbered as they are on the Activity page; applies to both kinds of captions; leave all unchecked to caption every tuner</span></div>
             <div class="tuner-picks" id="tuners"></div>
         </div>
 
@@ -297,7 +315,9 @@ async function busyPoll() {
         const r = await fetch('/api/captions');
         const s = await r.json();
         state.streaming = s.streaming;
+        state.playerWarnings = s.playerWarnings;
         applyBusy();
+        showPlayerWarnings();
     } catch (e) {}
 }
 
@@ -307,9 +327,36 @@ async function load() {
     render();
 }
 
+function showPlayerWarnings() {
+    const list = document.getElementById('player').checked ? state.playerWarnings || [] : [];
+    document.getElementById('playerWarn').innerHTML = list.map(w => `
+        <div class="warn" style="margin:0.6rem 0 0;">
+            <span class="dot"></span>
+            <div><div class="d">${esc(w)}</div></div>
+        </div>`).join('');
+}
+
+// With only player captions on, the speech controls have nothing to act on and
+// are put away. With player captions off the page is as it always was, so a
+// model can be fetched before speech is switched on.
+function layout() {
+    showPlayerWarnings();
+    const speech = document.getElementById('enabled').checked;
+    const player = document.getElementById('player').checked;
+    const show = speech || !player;
+    for (const id of ['persist', 'speechCard', 'speechFields', 'recogStat', 'restartNote']) {
+        document.getElementById(id).style.display = show ? '' : 'none';
+    }
+    document.getElementById('runtime').style.display = show ? '' : 'none';
+    document.getElementById('bothNote').style.display = speech && player ? '' : 'none';
+    document.getElementById('settingsHint').textContent =
+        !player ? '' : speech ? 'only Letter case also applies to player captions' : 'for player captions';
+}
+
 function render() {
     const cfg = state.config;
     document.getElementById('enabled').checked = cfg.enabled;
+    document.getElementById('player').checked = cfg.player;
     applyBusy();
     // Said only when it is true: captions are on and a driver is saved but not
     // loaded, which is the state switching them on has just created. Startup is
@@ -597,6 +644,7 @@ function render() {
         ? '<span class="small muted">No tuners are configured.</span>'
         : Array.from({length: state.tuners}, (_, i) =>
             `<label class="cc-switch"><input type="checkbox" class="tuner" value="${i}" ${picked.includes(i) ? 'checked' : ''}><span>Tuner ${i}</span></label>`).join('');
+    layout();
 }
 // The two presentations use the same two settings for different jobs, so the
 // page says which job each one is doing rather than offering one explanation
@@ -615,6 +663,7 @@ function render() {
 // Its own function rather than a re-render, because the language select calls
 // it — and render() puts every field back to what was last saved, so a change
 // that triggered one would undo itself.
+
 function spellingField(value) {
     const model = (state.models || []).find(m => m.key === state.config.model);
     const tellable = ((model && model.languages) || []).some(l => l.toLowerCase().startsWith('en-'));
@@ -652,6 +701,7 @@ function styleFields() {
 
 
 function pickModel(key) {
+    Object.assign(state.config, collect());
     state.config.model = key;
     const m = state.models.find(x => x.key === key);
     if (m && !m.languages.includes(state.config.language)) state.config.language = m.languages[0];
@@ -661,6 +711,7 @@ function pickModel(key) {
 function collect() {
     return {
         enabled: document.getElementById('enabled').checked,
+        player: document.getElementById('player').checked,
         mode: document.getElementById('mode').value || '',
         phraseSec: parseFloat(document.getElementById('phrase').value) || 0,
         speedWPM: parseInt(document.getElementById('speed').value, 10) || 0,
@@ -700,6 +751,7 @@ async function download(key) {
 }
 
 function pickEngine(key) {
+    Object.assign(state.config, collect());
     state.config.engine = key;
     render();
 }

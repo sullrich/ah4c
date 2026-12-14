@@ -705,20 +705,46 @@ func maybeWrapCaptions(src io.ReadCloser, tunerIndex int, label string) io.ReadC
 	captionTuneStarting()
 	src = newTuneSettleReader(src)
 	cfg := currentCaptionConfig()
-	if !cfg.Enabled {
+	engine := speechEngineFor(cfg, tunerIndex, label)
+	if cfg.Player && captionsTuner(cfg, tunerIndex) && tunerIndex >= 0 && tunerIndex < len(tuners) {
+		// The player's own captions need no model, so a box gets them whether
+		// or not speech captions can run for it.
+		if engine == nil {
+			engine = newTextEngine(cfg, label)
+		}
+		engine.player = newPlayerCaptions(tuners[tunerIndex].tunerip, label, engine.enc)
+	}
+	if engine == nil {
 		return src
 	}
-	if len(cfg.Tuners) > 0 {
-		found := false
-		for _, t := range cfg.Tuners {
-			if t == tunerIndex {
-				found = true
-				break
-			}
+
+	cs := &captionStream{src: src, engine: engine}
+	cs.pr, cs.pw = io.Pipe()
+	return cs
+}
+
+// captionsTuner is whether the settings ask for captions on this tuner. No
+// selection means every tuner.
+func captionsTuner(cfg captionConfig, tunerIndex int) bool {
+	if len(cfg.Tuners) == 0 {
+		return true
+	}
+	for _, t := range cfg.Tuners {
+		if t == tunerIndex {
+			return true
 		}
-		if !found {
-			return src
-		}
+	}
+	return false
+}
+
+// speechEngineFor returns the recognizer for a tune, or nil when speech
+// captions are off or cannot run for it.
+func speechEngineFor(cfg captionConfig, tunerIndex int, label string) *captionEngine {
+	if !cfg.Enabled {
+		return nil
+	}
+	if !captionsTuner(cfg, tunerIndex) {
+		return nil
 	}
 	// Everything about whether captions can run has been worked out already,
 	// off this path, and is read here as one value.
@@ -732,19 +758,16 @@ func maybeWrapCaptions(src io.ReadCloser, tunerIndex int, label string) io.ReadC
 	// for.
 	r := captionReadiness()
 	if !r.ok {
-		logger("[CC] %s %s, captions disabled for this tune", label, r.why)
-		return src
+		logger("[CC] %s %s, speech captions disabled for this tune", label, r.why)
+		return nil
 	}
 	m := r.model
 	engine, err := newCaptionEngine(cfg, m, label)
 	if err != nil {
 		logger("[CC] %s could not start captions: %v", label, err)
-		return src
+		return nil
 	}
-
-	cs := &captionStream{src: src, engine: engine}
-	cs.pr, cs.pw = io.Pipe()
-	return cs
+	return engine
 }
 
 func (cs *captionStream) run() {

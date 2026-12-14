@@ -63,6 +63,11 @@ type captionEngine struct {
 	// ready is set once the decoder is running and there is something to feed.
 	ready int64
 
+	// player follows the captions the app on the box is showing, or is nil.
+	// textOnly marks an engine with no recognizer behind it.
+	player   *playerCaptions
+	textOnly bool
+
 	// done is closed when the listening goroutine has returned. Nothing the
 	// engine owns may be freed before then: the recognizer is native code, and
 	// freeing a session out from under a call in flight is a crash, not an
@@ -140,6 +145,23 @@ func newCaptionEngine(cfg captionConfig, m captionModel, label string) (*caption
 	// than merely begun.
 	e.cfg2, e.model2 = cfg, m
 	return e, nil
+}
+
+// newTextEngine is an engine that only carries text handed to it: no model is
+// loaded and no audio is decoded.
+func newTextEngine(cfg captionConfig, label string) *captionEngine {
+	enc := newCEA608("rollup3", cfg.Uppercase, cfg.OnScreenSec, cfg.SpeedWPM, 0)
+	enc.minRollGap = 0
+	// A box running an app that never writes captions gets none at all.
+	enc.unheard.Store(true)
+	return &captionEngine{
+		enc:      enc,
+		label:    label,
+		cfg:      cfg,
+		textOnly: true,
+		closed:   make(chan struct{}),
+		done:     make(chan struct{}),
+	}
 }
 
 // finish marks the engine done, exactly once, whoever gets there first.
@@ -1359,6 +1381,10 @@ func (e *captionEngine) show(text string, breakAfter bool) {
 // write puts a phrase into the caption encoder.
 func (e *captionEngine) write(text string, breakAfter bool) {
 	text = respell(text, e.cfg.Spelling)
+	if e.player != nil {
+		e.player.speak(func() { e.enc.pushText(text, breakAfter) })
+		return
+	}
 	e.enc.pushText(text, breakAfter)
 }
 
@@ -2477,6 +2503,12 @@ func tunesPending() bool {
 
 // feed offers stream bytes to the recognizer without blocking.
 func (e *captionEngine) feed(b []byte) {
+	if e.player != nil {
+		e.player.start()
+	}
+	if e.textOnly {
+		return
+	}
 	// The tune has to finish before anything expensive starts: bytes have to
 	// have been flowing for captionSettle, not merely have begun. Arrival of
 	// this call is itself the proof the stream is still alive at the deadline.
@@ -2523,6 +2555,9 @@ func (e *captionEngine) feed(b []byte) {
 func (e *captionEngine) Close() {
 	e.once.Do(func() {
 		close(e.closed)
+		if e.player != nil {
+			e.player.stop()
+		}
 		// Stopping ffmpeg closes the pipe the listener is blocked on, which is
 		// what lets it notice the shutdown and return.
 		//
