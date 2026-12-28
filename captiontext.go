@@ -444,6 +444,7 @@ func (c *cea608) loadScreen(rows []string) {
 	for i, row := range rows {
 		c.pac(16-len(rows)+i, start/4*4)
 		c.tab(start % 4)
+		c.col = start
 		for _, r := range row {
 			c.writeRune(r)
 		}

@@ -73,6 +73,19 @@ func play608(t *testing.T, in []shot, tail float64) (seen, switches []shot) {
 				front[13], front[14], front[15] = front[14], front[15], ""
 			}
 		case a == ccTabCC1:
+		case a == ccSpecialCC1 && b >= 0x30 && b < 0x40:
+			for r, code := range cc608Special {
+				if code == b {
+					mem[row] += string(r)
+				}
+			}
+		case (a == 0x12 || a == 0x13) && b >= 0x20 && b < 0x40:
+			for r, code := range cc608Extended {
+				if code == [2]byte{a, b} {
+					was := []rune(mem[row])
+					mem[row] = string(was[:len(was)-1]) + string(r)
+				}
+			}
 		case a >= 0x10 && a < 0x18 && b >= 0x40:
 			for r := range ccPACRow {
 				if ccPACRow[r] == a && ccPACBase[r]&0x60 == b&0x60 {
@@ -82,8 +95,14 @@ func play608(t *testing.T, in []shot, tail float64) (seen, switches []shot) {
 		default:
 			for _, ch := range []byte{a, b} {
 				if ch >= 0x20 {
-					mem[row] += string(rune(ch))
-					if len(mem[row]) > 32 {
+					r := rune(ch)
+					for native, code := range cc608Native {
+						if code == ch {
+							r = native
+						}
+					}
+					mem[row] += string(r)
+					if len([]rune(mem[row])) > 32 {
 						t.Fatalf("row too wide: %q", mem[row])
 					}
 				}
@@ -222,5 +241,77 @@ func TestPopOnLagDoesNotGrow(t *testing.T) {
 		if !ok || at-in[i].at > 1.5 {
 			t.Errorf("%q due %.2f, up %.2f (shown %v)", in[i].text, in[i].at, at, ok)
 		}
+	}
+}
+
+// everyCharacter is a screen for each few characters with a code of their own.
+func everyCharacter() []string {
+	return []string{
+		"[♪♪♪]\n♪ Toyland, joyland ♪", "¿Qué pasa? ¡Mañana! f***", "72°, £5, 25¢, ½ cup",
+		"®™©℠ • ¥ «» ÷", "àèâêîôû áéíóúçñÑ", "ÁÉÓÚÜüÀÂÇÈÊËëÎÏï", "ÔÙùÛÃãÍÌìÒòÕõ", "ÄäÖößÅåØø {}\\^_|~",
+	}
+}
+
+func TestSpecialCharacters(t *testing.T) {
+	var in []shot
+	for i, s := range everyCharacter() {
+		in = append(in, shot{1 + 4*float64(i), s})
+	}
+	seen, _ := play608(t, in, 5)
+	if got := texts(seen); fmt.Sprintf("%q", got) != fmt.Sprintf("%q", everyCharacter()) {
+		t.Errorf("saw  %q\nwant %q", got, everyCharacter())
+	}
+	for in, want := range map[string]string{
+		"♫ Wait… ♬": "♪ Wait... ♪", "\u200eOne\u200b": "One", "€5 ‘so’ — “it”": "EUR5 'so' - \"it\"",
+		"an accent in the last column, é.": "an accent in the last column, é.",
+		"an accent in the last columns, É": "an accent in the last columns, E",
+	} {
+		seen, _ := play608(t, []shot{{1, in}}, 4)
+		if got := texts(seen); len(got) != 1 || got[0] != want {
+			t.Errorf("%q: saw %q, want %q", in, got, want)
+		}
+	}
+}
+
+// The meter must not come between the copies of a code, or it shows twice.
+func TestCodesAreNotPartedByTheMeter(t *testing.T) {
+	c := newCEA608("rollup3", false, 4, 120, ccLagFallback)
+	c.setPictureRate(cc608NominalRate)
+	c.pushText(strings.Repeat("la ♪♪ É ", 12), true)
+	var sent [][2]byte
+	for i := 0; i < 3000; i++ {
+		c.advanceStream(time.Second / 30)
+		sent = append(sent, c.next())
+	}
+	for i := 0; i < len(sent); i++ {
+		if b := sent[i][0] & 0x7F; b >= 0x10 && b < 0x20 {
+			if i+1 == len(sent) || sent[i+1] != sent[i] {
+				t.Fatalf("pair %d %x went out without its repeat", i, sent[i])
+			}
+			i++
+		}
+	}
+}
+
+// TestWriteSCC writes the characters as a caption file, for checking with
+// another decoder. It only runs when CAPTION_SCC names the file to write.
+func TestWriteSCC(t *testing.T) {
+	name := os.Getenv("CAPTION_SCC")
+	if name == "" {
+		t.Skip("CAPTION_SCC not set")
+	}
+	out := "Scenarist_SCC V1.0\n"
+	for i, text := range everyCharacter() {
+		e := newTextEngine(captionConfig{}, "test")
+		e.enc.setStyle(playerStyle)
+		e.enc.showScreen(text, false)
+		out += fmt.Sprintf("\n00:00:%02d:00\t", 2+i*5)
+		for _, p := range e.enc.queue {
+			out += fmt.Sprintf("%02x%02x ", p[0], p[1])
+		}
+		out += "\n"
+	}
+	if err := os.WriteFile(name, []byte(out), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }

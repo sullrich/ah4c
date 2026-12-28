@@ -28,14 +28,16 @@ const (
 	cc608Null = 0x00 // padding, before parity
 
 	ccCtrlCC1 = 0x14 // control code channel prefix for CC1
-	ccRU2     = 0x25 // roll up 2 rows
-	ccRU3     = 0x26 // roll up 3 rows
-	ccRU4     = 0x27 // roll up 4 rows
-	ccCR      = 0x2D // carriage return
-	ccEDM     = 0x2C // erase displayed memory
-	ccEOC     = 0x2F // end of caption (pop-on flip)
-	ccRCL     = 0x20 // resume caption loading
-	ccENM     = 0x2E // erase non-displayed memory
+	// ccSpecialCC1 is the prefix for the special characters.
+	ccSpecialCC1 = 0x11
+	ccRU2        = 0x25 // roll up 2 rows
+	ccRU3        = 0x26 // roll up 3 rows
+	ccRU4        = 0x27 // roll up 4 rows
+	ccCR         = 0x2D // carriage return
+	ccEDM        = 0x2C // erase displayed memory
+	ccEOC        = 0x2F // end of caption (pop-on flip)
+	ccRCL        = 0x20 // resume caption loading
+	ccENM        = 0x2E // erase non-displayed memory
 )
 
 // odd608 sets bit 7 so the byte carries odd parity, which is what a 608 decoder
@@ -65,6 +67,9 @@ func odd608(b byte) byte {
 //
 // The ASCII characters occupying the accented positions have to be blanked
 // rather than passed through, or an asterisk would be shown as an á.
+//
+// Characters with a longer code are written by writeRune; for those in the
+// extended sets, this is what shows on a decoder that lacks them.
 func cc608Char(r rune) byte {
 	if b, ok := cc608Native[r]; ok {
 		return b
@@ -89,6 +94,53 @@ func cc608Char(r rune) byte {
 var cc608Native = map[rune]byte{
 	'á': 0x2A, 'é': 0x5C, 'í': 0x5E, 'ó': 0x5F, 'ú': 0x60,
 	'ç': 0x7B, '÷': 0x7C, 'Ñ': 0x7D, 'ñ': 0x7E,
+}
+
+// cc608Special are the characters with a two-byte code of their own, which every
+// decoder has.
+var cc608Special = map[rune]byte{
+	'®': 0x30, '°': 0x31, '½': 0x32, '¿': 0x33, '™': 0x34, '¢': 0x35, '£': 0x36, '♪': 0x37,
+	'à': 0x38, 'è': 0x3A, 'â': 0x3B, 'ê': 0x3C, 'î': 0x3D, 'ô': 0x3E, 'û': 0x3F,
+}
+
+// cc608Extended are the characters of the two extended sets. A decoder that has
+// them steps back over the character before, so each is sent after the nearest
+// thing in the basic set, which is what a decoder without them leaves showing.
+//
+// Curly quotes and dashes have codes here too and are folded all the same: they
+// are common, look much like the plain ones, and every code delays a caption.
+var cc608Extended = map[rune][2]byte{
+	'Á': {0x12, 0x20}, 'É': {0x12, 0x21}, 'Ó': {0x12, 0x22}, 'Ú': {0x12, 0x23},
+	'Ü': {0x12, 0x24}, 'ü': {0x12, 0x25}, '¡': {0x12, 0x27}, '*': {0x12, 0x28},
+	'©': {0x12, 0x2B}, '℠': {0x12, 0x2C}, '•': {0x12, 0x2D},
+	'À': {0x12, 0x30}, 'Â': {0x12, 0x31}, 'Ç': {0x12, 0x32}, 'È': {0x12, 0x33},
+	'Ê': {0x12, 0x34}, 'Ë': {0x12, 0x35}, 'ë': {0x12, 0x36}, 'Î': {0x12, 0x37},
+	'Ï': {0x12, 0x38}, 'ï': {0x12, 0x39}, 'Ô': {0x12, 0x3A}, 'Ù': {0x12, 0x3B},
+	'ù': {0x12, 0x3C}, 'Û': {0x12, 0x3D}, '«': {0x12, 0x3E}, '»': {0x12, 0x3F},
+	'Ã': {0x13, 0x20}, 'ã': {0x13, 0x21}, 'Í': {0x13, 0x22}, 'Ì': {0x13, 0x23},
+	'ì': {0x13, 0x24}, 'Ò': {0x13, 0x25}, 'ò': {0x13, 0x26}, 'Õ': {0x13, 0x27},
+	'õ': {0x13, 0x28}, '{': {0x13, 0x29}, '}': {0x13, 0x2A}, '\\': {0x13, 0x2B},
+	'^': {0x13, 0x2C}, '_': {0x13, 0x2D}, '|': {0x13, 0x2E}, '~': {0x13, 0x2F},
+	'Ä': {0x13, 0x30}, 'ä': {0x13, 0x31}, 'Ö': {0x13, 0x32}, 'ö': {0x13, 0x33},
+	'ß': {0x13, 0x34}, '¥': {0x13, 0x35}, 'Å': {0x13, 0x38}, 'å': {0x13, 0x39},
+	'Ø': {0x13, 0x3A}, 'ø': {0x13, 0x3B},
+}
+
+// cc608Pairs is how many byte pairs text takes, counting the two copies of each
+// code from the tables above.
+func cc608Pairs(text string) int {
+	chars, codes := 0, 0
+	for _, r := range text {
+		if _, ok := cc608Special[r]; ok {
+			codes += 2
+			continue
+		}
+		chars++
+		if _, ok := cc608Extended[r]; ok {
+			codes += 2
+		}
+	}
+	return (chars+1)/2 + codes
 }
 
 // cc608Fold folds the letters the European languages need onto the basic set.
@@ -119,19 +171,22 @@ var cc608Fold = map[rune]byte{
 	'þ': 'p', 'Þ': 'P', 'ŭ': 'u', 'Ŭ': 'U',
 	'‘': '\'', '’': '\'', '‚': '\'', '‹': '<', '›': '>',
 	'“': '"', '”': '"', '„': '"', '«': '"', '»': '"',
-	'—': '-', '–': '-', '‑': '-', '−': '-',
-	'…': '.', '·': '.', '•': '-',
+	'—': '-', '–': '-', '‑': '-', '−': '-', '‐': '-', '―': '-',
+	'·': '.', '•': '-', '′': '\'', '″': '"',
+	'¡': '!', '©': 'c', '¥': 'Y', 'ß': 's',
 	'\u00a0': ' ', '\u202f': ' ', '\u2009': ' ',
 }
 
 // cc608Expand spells out the characters that carry meaning and have no letter
 // to fold onto, so a price or a fraction is not silently blanked.
 var cc608Expand = map[rune]string{
-	'€': "EUR", '£': "GBP", '¥': "YEN", '¢': "c", '¤': "",
-	'æ': "ae", 'Æ': "AE", 'œ': "oe", 'Œ': "OE", 'ß': "ss",
-	'½': "1/2", '¼': "1/4", '¾': "3/4", '°': " degrees",
-	'±': "+/-", '×': "x", '™': "(TM)", '©': "(C)", '®': "(R)",
+	'€': "EUR", '¤': "", '…': "...",
+	'æ': "ae", 'Æ': "AE", 'œ': "oe", 'Œ': "OE",
+	'¼': "1/4", '¾': "3/4", '±': "+/-", '×': "x",
 	'µ': "u", '§': "S", '¶': "P", '†': "+", '‡': "++",
+	'♫': "♪", '♬': "♪", '♩': "♪", '🎵': "♪", '🎶': "♪",
+	// Marks that take up no room, which web captions carry.
+	'\u00ad': "", '\u200b': "", '\u200e': "", '\u200f': "", '\u2060': "", '\ufeff': "",
 }
 
 // cc608ExpandText spells out the characters that have no single letter to fold
@@ -1376,7 +1431,23 @@ func (c *cea608) flushPopon(final bool) {
 
 // writeRune appends a character, pairing it with the previous one where it can.
 // 608 always moves two bytes at a time, so a lone character is padded.
+//
+// A character from outside the basic set is a code sent twice, like a control
+// code: a decoder drops the repeat, so two notes in a row are four pairs. FFmpeg
+// drops every repeat and shows one note, as it does for any broadcast's captions.
 func (c *cea608) writeRune(r rune) {
+	if code, ok := cc608Special[r]; ok {
+		pair := [2]byte{odd608(ccSpecialCC1), odd608(code)}
+		c.queue = append(c.queue, pair, pair)
+		c.col++
+		return
+	}
+	// The code steps back one column, and from the last column of the grid that
+	// is the wrong one, the cursor having had nowhere to go.
+	if code, ok := cc608Extended[r]; ok && c.col < c.maxCol-1 {
+		pair := [2]byte{odd608(code[0]), odd608(code[1])}
+		defer func() { c.queue = append(c.queue, pair, pair) }()
+	}
 	b := cc608Char(r)
 	if n := len(c.queue); n > 0 && c.queue[n-1][1] == odd608(cc608Null) && c.queue[n-1][0] != odd608(ccCtrlCC1) {
 		c.queue[n-1][1] = odd608(b)
@@ -1986,7 +2057,7 @@ func (c *cea608) popLoad(words []ccWord) time.Duration {
 	pairs := 8 // RCL, ENM, EDM and EOC, each sent twice
 	for _, row := range rows608(words, c.textCol) {
 		pairs += 4 // preamble and tab, each sent twice
-		pairs += (len([]rune(row)) + 1) / 2
+		pairs += cc608Pairs(row)
 	}
 	return time.Duration(float64(pairs) / c.pairRate() * float64(time.Second))
 }
@@ -2002,9 +2073,14 @@ func (c *cea608) popGap() time.Duration {
 }
 
 // headIsControl reports whether the next thing out is a control code rather
-// than text. Callers hold the lock.
+// than text. A character with a code of its own counts as one: it is sent twice
+// and the copies must not be parted either. Callers hold the lock.
 func (c *cea608) headIsControl() bool {
-	return len(c.queue) > 0 && c.queue[0][0] == odd608(ccCtrlCC1)
+	if len(c.queue) == 0 {
+		return false
+	}
+	b := c.queue[0][0] & 0x7F
+	return b >= 0x10 && b < 0x20
 }
 
 // reset throws away everything the encoder is holding, so it begins where the
