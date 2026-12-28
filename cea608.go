@@ -221,6 +221,8 @@ type cea608 struct {
 	// pendingBreak is a carriage return the last phrase finished with and this
 	// one has yet to spend. See pushText.
 	pendingBreak bool
+	// shownAt is when the last caption queued by showScreen goes up.
+	shownAt time.Time
 }
 
 // streamNow is the time on the presentation timeline: what the viewer's clock
@@ -2026,6 +2028,7 @@ func (c *cea608) reset() {
 	c.lastCR = time.Time{}
 	c.blockCopies = 0
 	c.crCopies = 0
+	c.shownAt = time.Time{}
 }
 
 func (c *cea608) backlog() int {
