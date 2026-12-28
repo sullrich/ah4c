@@ -178,6 +178,38 @@ func TestStyleFollowsTheCaptions(t *testing.T) {
 	}
 }
 
+func TestLiveCaptionsClearWithTheChannel(t *testing.T) {
+	typed := func(at float64, say string) (in []shot) {
+		for i := 1; i <= len(say); i++ {
+			in = append(in, shot{at + float64(i)/20, say[:i]})
+		}
+		return in
+	}
+	in := typed(1, "THAT IS ALL FOR TONIGHT.") // done at 2.2
+	in = append(in, shot{2.3, ""})             // before the last word was let go
+	in = append(in, typed(8, "GOOD MORNING.")...)
+	in = append(in, shot{11, ""})
+	in = append(in, typed(11.05, "BACK AT ONCE.")...)
+	in = append(in, shot{14, ""}) // the last word is let go by this, not by the wall clock
+	seen, _ := play608(t, in, 3)
+	blank, full := 0.0, 0.0
+	for _, s := range seen {
+		if strings.HasSuffix(s.text, "TONIGHT.") && full == 0 {
+			full = s.at
+		}
+		if s.text == "" && blank == 0 {
+			blank = s.at
+		}
+	}
+	if full == 0 || blank < full+0.9 || blank > 4 {
+		t.Errorf("last word up at %.2f, cleared at %.2f", full, blank)
+	}
+	all := fmt.Sprintf("%q", texts(seen))
+	if strings.Contains(all, "TONIGHT.\\nGOOD") || !strings.Contains(all, `"GOOD MORNING."`) || !strings.Contains(all, `"GOOD MORNING.\nBACK AT ONCE."`) {
+		t.Errorf("saw %s", all)
+	}
+}
+
 func TestLongRowIsWrapped(t *testing.T) {
 	say := "This one row of a web caption is a good deal wider than thirty-two columns."
 	seen, _ := play608(t, []shot{{1, say}}, 4)

@@ -331,6 +331,37 @@ func (c *cea608) setStyle(s encoderStyle) encoderStyle {
 	return old
 }
 
+// clearRoll clears the screen once what is queued has gone out. lastWord says a
+// word was sent with it, held until now, which gets its least time on screen.
+func (c *cea608) clearRoll(lastWord bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.started {
+		return
+	}
+	c.shownAt = time.Time{}
+	if lastWord {
+		c.shownAt = c.queueEnds()
+		c.holdShown(0)
+	}
+	c.ctrl(ccEDM)
+	c.started = false
+	c.col = 0
+	c.pendingBreak = false
+	c.lastText = time.Time{}
+}
+
+// resumeRoll takes back a clearing that is still waiting on that last word, so
+// new text rolls the line up instead of waiting too.
+func (c *cea608) resumeRoll() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.started && !c.shownAt.IsZero() {
+		c.dropClear()
+		c.shownAt = time.Time{}
+	}
+}
+
 // breakLine ends the current row once there is something to put on the next.
 func (c *cea608) breakLine() {
 	c.mu.Lock()
@@ -772,7 +803,9 @@ func (p *playerCaptions) handle(line playerLine) {
 		return
 	}
 	p.push(ended)
-	if newScreen {
+	if *line.Text == "" {
+		p.enc.clearRoll(len(ended) > 0)
+	} else if newScreen {
 		p.enc.breakLine()
 	}
 	p.push(words)
@@ -795,6 +828,7 @@ func (p *playerCaptions) handle(line playerLine) {
 // push sends words to the encoder. Callers hold the lock.
 func (p *playerCaptions) push(words []string) {
 	if len(words) > 0 {
+		p.enc.resumeRoll()
 		p.enc.pushText(strings.Join(words, " "), false)
 	}
 }
