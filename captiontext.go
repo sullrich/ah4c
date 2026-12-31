@@ -326,8 +326,40 @@ func (c *cea608) setStyle(s encoderStyle) encoderStyle {
 	c.started = false
 	c.col = 0
 	c.pendingBreak = false
+	c.shownAt = time.Time{}
 	c.ctrl(ccEDM)
 	return old
+}
+
+// clearRoll clears the screen once what is queued has gone out. lastWord says a
+// word was sent with it, held until now, which gets its least time on screen.
+func (c *cea608) clearRoll(lastWord bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.started {
+		return
+	}
+	c.shownAt = time.Time{}
+	if lastWord {
+		c.shownAt = c.queueEnds()
+		c.holdShown(0)
+	}
+	c.ctrl(ccEDM)
+	c.started = false
+	c.col = 0
+	c.pendingBreak = false
+	c.lastText = time.Time{}
+}
+
+// resumeRoll takes back a clearing that is still waiting on that last word, so
+// new text rolls the line up instead of waiting too.
+func (c *cea608) resumeRoll() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.started && !c.shownAt.IsZero() {
+		c.dropClear()
+		c.shownAt = time.Time{}
+	}
 }
 
 // breakLine ends the current row once there is something to put on the next.
@@ -358,7 +390,203 @@ func nextPMTVersion(p []byte) {
 }
 
 // playerStyle is roll-up with no metering: the app has already paced the words.
+// Whole captions sent with showScreen use it too, being timed by the app as well.
 var playerStyle = encoderStyle{rows: ccRU3}
+
+const (
+	// playerMaxBehind is how much may wait to be sent, in seconds, before whole
+	// captions that have not started loading give way to the newest.
+	playerMaxBehind = 2.0
+	// playerMinShown is the least time a whole caption stays up. Loading makes
+	// a caption late but not its clearing, so a brief one could be gone as soon
+	// as it appeared.
+	playerMinShown = time.Second
+	// playerMaxRows is how many rows one pop-on caption may have.
+	playerMaxRows = 4
+)
+
+// showScreen shows text as one pop-on caption, keeping its rows, or clears the
+// screen if text is empty. grown says it is the last caption with more on the
+// end, so one still waiting to be sent is only an unfinished copy of this one.
+//
+// The recognizer's box style is not used: it decides for itself what goes in a
+// caption and how long it stays, and here the app has decided both.
+func (c *cea608) showScreen(text string, grown bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if strings.TrimSpace(text) == "" {
+		if c.started {
+			c.holdShown(0)
+			c.ctrl(ccEDM)
+			c.started = false
+			c.lastText = time.Time{}
+		}
+		return
+	}
+	if grown || float64(len(c.queue)) > playerMaxBehind*c.pairRate() {
+		c.dropWaiting()
+	}
+	c.dropClear()
+	rows := c.screenRows(text)
+	for len(rows) > 0 {
+		n := min(len(rows), playerMaxRows)
+		c.loadScreen(rows[:n])
+		rows = rows[n:]
+	}
+	c.started = true
+	c.lastText = c.streamNow()
+}
+
+// screenRows is text as the rows to show, wrapped again only if one is too wide.
+// Callers hold the lock.
+func (c *cea608) screenRows(text string) []string {
+	text = cc608ExpandText(text)
+	var rows []string
+	wide := false
+	for _, row := range strings.Split(text, "\n") {
+		if row = strings.Join(strings.Fields(row), " "); row != "" {
+			rows = append(rows, row)
+			wide = wide || len([]rune(row)) > c.maxCol
+		}
+	}
+	if wide {
+		rows = wrap608(strings.Fields(text), c.maxCol)
+	}
+	if c.upper {
+		for i := range rows {
+			rows[i] = strings.ToUpper(rows[i])
+		}
+	}
+	return rows
+}
+
+// loadScreen queues one caption: written out of sight, then swapped in. Callers
+// hold the lock.
+func (c *cea608) loadScreen(rows []string) {
+	ahead := c.queue
+	c.queue = nil
+	c.ctrl(ccRCL)
+	c.ctrl(ccENM)
+	longest := 0
+	for _, row := range rows {
+		longest = max(longest, len([]rune(row)))
+	}
+	start := max(0, (c.maxCol-longest)/2)
+	for i, row := range rows {
+		c.pac(16-len(rows)+i, start/4*4)
+		c.tab(start % 4)
+		c.col = start
+		for _, r := range row {
+			c.writeRune(r)
+		}
+	}
+	load := c.queue
+	c.queue = ahead
+	c.holdShown(len(load))
+	c.queue = append(c.queue, load...)
+	c.ctrl(ccEDM)
+	c.ctrl(ccEOC)
+	c.col = 0
+	c.shownAt = c.queueEnds()
+}
+
+// queueEnds is when everything queued will have been sent. Callers hold the lock.
+func (c *cea608) queueEnds() time.Time {
+	return c.streamNow().Add(time.Duration(float64(len(c.queue)) / c.pairRate() * float64(time.Second)))
+}
+
+// holdShown pads the queue so that the last caption queued has its least time
+// on screen before what comes next, which takes load pairs to send. Callers hold
+// the lock.
+func (c *cea608) holdShown(load int) {
+	if c.shownAt.IsZero() {
+		return
+	}
+	left := playerMinShown - c.queueEnds().Sub(c.shownAt)
+	for n := int(left.Seconds()*c.pairRate()) - load; n > 0; n-- {
+		c.queue = append(c.queue, [2]byte{odd608(cc608Null), odd608(cc608Null)})
+	}
+}
+
+// dropClear takes back a clearing of the screen that has not been sent, and the
+// wait in front of it. The next caption erases the last one itself, and can load
+// while that one is still up. Callers hold the lock.
+func (c *cea608) dropClear() {
+	edm := [2]byte{odd608(ccCtrlCC1), odd608(ccEDM)}
+	n := len(c.queue)
+	if n < 2 || c.queue[n-1] != edm || c.queue[n-2] != edm {
+		return
+	}
+	for n -= 2; n > 0 && c.queue[n-1] == [2]byte{odd608(cc608Null), odd608(cc608Null)}; n-- {
+	}
+	c.queue = c.queue[:n]
+}
+
+// dropWaiting drops the captions that are not being sent yet. The one that is
+// goes out whole: half of it may already be on its way. Callers hold the lock.
+func (c *cea608) dropWaiting() {
+	eoc := [2]byte{odd608(ccCtrlCC1), odd608(ccEOC)}
+	for i, pair := range c.queue {
+		if pair != eoc {
+			continue
+		}
+		// Both copies of the swap, or the second alone if the first has gone.
+		for i < len(c.queue) && c.queue[i] == eoc {
+			i++
+		}
+		c.queue = c.queue[:i]
+		c.shownAt = c.queueEnds()
+		return
+	}
+}
+
+const (
+	// styleWindow changes are looked at, and styleRoll of them carrying on from
+	// the caption before means live captions.
+	styleWindow = 8
+	styleRoll   = 5
+	// stylePop whole captions in a row means prepared ones. Live captions clear
+	// or change the screen now and then, but keep typing in between.
+	stylePop = 3
+)
+
+// playerPacing tells live captions, which grow and scroll, from prepared ones,
+// which are replaced whole. The app sends only the text on screen, so how that
+// changes is all there is to go by. It starts as prepared.
+type playerPacing struct {
+	roll     bool
+	recent   []bool // whether each of the last few changes carried on
+	replaced int    // how many whole captions in a row
+}
+
+// note takes a change of the text and reports whether the style changed.
+func (s *playerPacing) note(carriedOn bool) bool {
+	s.recent = append(s.recent, carriedOn)
+	if len(s.recent) > styleWindow {
+		s.recent = s.recent[1:]
+	}
+	if carriedOn {
+		s.replaced = 0
+	} else {
+		s.replaced++
+	}
+	n := 0
+	for _, on := range s.recent {
+		if on {
+			n++
+		}
+	}
+	was := s.roll
+	if s.roll {
+		s.roll = s.replaced < stylePop
+	} else {
+		s.roll = n >= styleRoll
+	}
+	if s.roll != was {
+		s.recent, s.replaced = nil, 0
+	}
+	return s.roll != was
+}
 
 // ---------------------------------------------------------------------------
 // Following the box
@@ -385,6 +613,7 @@ type playerCaptions struct {
 
 	mu      sync.Mutex
 	words   playerWords
+	pacing  playerPacing
 	using   bool         // the encoder is carrying the player's text
 	speech  encoderStyle // what to put back for the recognizer
 	track   *bool
@@ -546,16 +775,37 @@ func (p *playerCaptions) handle(line playerLine) {
 			p.using = true
 			p.speech = p.enc.setStyle(playerStyle)
 			p.enc.unheard.Store(false)
-			p.words = playerWords{}
+			p.words, p.pacing = playerWords{}, playerPacing{}
 			logger("[CC] %s captions are coming from the player", p.label)
 		}
 	}
 	if !p.using {
 		return
 	}
+	// A caption after an empty screen is a new one, whatever it says.
+	first := len(p.words.prev) == 0
 	ended, words, newScreen := p.words.update(*line.Text)
+	carriedOn := !first && !newScreen
+	if *line.Text != "" && p.pacing.note(carriedOn) {
+		p.enc.setStyle(playerStyle)
+		if p.pacing.roll {
+			// Type out what is on screen from its first word.
+			p.words = playerWords{}
+			ended, words, newScreen = p.words.update(*line.Text)
+		}
+	}
+	if !p.pacing.roll {
+		if p.hold != nil {
+			p.hold.Stop()
+		}
+		p.holds++
+		p.enc.showScreen(*line.Text, carriedOn)
+		return
+	}
 	p.push(ended)
-	if newScreen {
+	if *line.Text == "" {
+		p.enc.clearRoll(len(ended) > 0)
+	} else if newScreen {
 		p.enc.breakLine()
 	}
 	p.push(words)
@@ -578,6 +828,7 @@ func (p *playerCaptions) handle(line playerLine) {
 // push sends words to the encoder. Callers hold the lock.
 func (p *playerCaptions) push(words []string) {
 	if len(words) > 0 {
+		p.enc.resumeRoll()
 		p.enc.pushText(strings.Join(words, " "), false)
 	}
 }
